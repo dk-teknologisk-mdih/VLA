@@ -17,6 +17,13 @@ OpenVLA action layout (un-normalized, single-step *relative* command):
 
 NOTE: openvla-7b + bridge_orig was trained on a WidowX/BridgeData V2 setup. Expect
 to fine-tune and to verify frame/gripper conventions before trusting it on a Franka.
+
+OpenVLA-OFT (--use-oft):
+    Pass --use-oft to run a checkpoint fine-tuned with the openvla-oft pipeline
+    (see 6_finetune_openvla.py --use-oft). The model then predicts a *chunk* of
+    continuous actions per query, which is executed open-loop. Mirror the flags
+    used during fine-tuning: --use-proprio, --use-film, --use-l1-regression /
+    --use-diffusion, --num-images-in-input, --center-crop, --lora-rank.
 """
 
 # === faulthandler: print Python traceback on SIGSEGV ===
@@ -28,6 +35,15 @@ os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
+
+# When --use-oft is given, the openvla-oft/ codebase must shadow any installed
+# `prismatic` / `experiments` packages *before* either is imported below, since
+# both openvla/ and openvla-oft/ ship a `prismatic` package but only the OFT one
+# supports action chunking, continuous action heads, proprio, and FiLM.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_USE_OFT = "--use-oft" in sys.argv
+if _USE_OFT:
+    sys.path.insert(0, os.path.join(_SCRIPT_DIR, "openvla-oft"))
 
 try:
     import tensorflow as tf
@@ -78,6 +94,9 @@ GRIPPER_OPEN_THRESHOLD = 0.5
 # deoxys OSC gripper command convention: -1.0 opens, 1.0 closes.
 GRIPPER_OPEN_CMD = -1.0
 GRIPPER_CLOSE_CMD = 1.0
+# Franka Panda hand max opening width (meters); matches 3_convert_data_to_rlds.py,
+# used to normalize the gripper dimension of the OFT proprio state.
+GRIPPER_MAX_WIDTH = 0.08
 
 # A reasonable "home" configuration to start every episode from.
 RESET_JOINT_POSITIONS = [
@@ -148,6 +167,70 @@ def parse_args():
         "--no-display",
         action="store_true",
         help="Disable the live camera feed window.",
+    )
+    # OpenVLA-OFT (mirror the flags used during fine-tuning, see 6_finetune_openvla.py).
+    parser.add_argument(
+        "--use-oft",
+        action="store_true",
+        help="Run an OpenVLA-OFT checkpoint (openvla-oft/ codebase): continuous action "
+        "head + action chunking, executed open-loop.",
+    )
+    parser.add_argument(
+        "--use-proprio",
+        action="store_true",
+        help="[OFT] Model was fine-tuned with proprioceptive state input.",
+    )
+    parser.add_argument(
+        "--use-film",
+        action="store_true",
+        help="[OFT] Model was fine-tuned with FiLM language-vision conditioning.",
+    )
+    parser.add_argument(
+        "--use-l1-regression",
+        action="store_true",
+        help="[OFT] Use the L1 regression action head. If neither this nor "
+        "--use-diffusion is given with --use-oft, L1 regression is assumed (OFT default).",
+    )
+    parser.add_argument(
+        "--use-diffusion",
+        action="store_true",
+        help="[OFT] Use the diffusion action head instead of L1 regression.",
+    )
+    parser.add_argument(
+        "--center-crop",
+        action="store_true",
+        help="[OFT] Center-crop input images (use if fine-tuned with random-crop image aug).",
+    )
+    parser.add_argument(
+        "--num-images-in-input",
+        type=int,
+        default=1,
+        help="[OFT] Number of camera images per step (1 = primary only). Default: 1.",
+    )
+    parser.add_argument(
+        "--lora-rank",
+        type=int,
+        default=32,
+        help="[OFT] LoRA rank used during fine-tuning (only needed with --use-film). Default: 32.",
+    )
+    parser.add_argument(
+        "--num-diffusion-steps-train",
+        type=int,
+        default=50,
+        help="[OFT] Diffusion steps used during training (with --use-diffusion). Default: 50.",
+    )
+    parser.add_argument(
+        "--num-diffusion-steps-inference",
+        type=int,
+        default=50,
+        help="[OFT] Diffusion steps used at inference (with --use-diffusion). Default: 50.",
+    )
+    parser.add_argument(
+        "--num-open-loop-steps",
+        type=int,
+        default=None,
+        help="[OFT] Number of actions from each predicted chunk to execute open-loop "
+        "before re-querying the policy. Default: the full chunk (NUM_ACTIONS_CHUNK).",
     )
     return parser.parse_args()
 
@@ -341,6 +424,100 @@ def load_vla(model_name: str, device: str):
     return processor, vla
 
 
+def load_vla_oft(args):
+    """Load an OpenVLA-OFT checkpoint plus its extra component checkpoints.
+
+    Uses the loading utilities from openvla-oft/experiments/robot/openvla_utils.py
+    (action head, optional proprio projector / noisy action projector / FiLM).
+    Returns (cfg, processor, vla, action_head, proprio_projector, noisy_action_projector).
+    """
+    from types import SimpleNamespace
+
+    from experiments.robot.openvla_utils import (
+        get_action_head,
+        get_noisy_action_projector,
+        get_processor,
+        get_proprio_projector,
+        get_vla,
+    )
+    from prismatic.vla.constants import NUM_ACTIONS_CHUNK, PROPRIO_DIM
+
+    if not (args.use_l1_regression or args.use_diffusion):
+        logger.info("--use-oft given without --use-l1-regression/--use-diffusion; "
+                    "assuming L1 regression head (OFT default).")
+        args.use_l1_regression = True
+
+    cfg = SimpleNamespace(
+        pretrained_checkpoint=args.model,
+        use_l1_regression=args.use_l1_regression,
+        use_diffusion=args.use_diffusion,
+        num_diffusion_steps_train=args.num_diffusion_steps_train,
+        num_diffusion_steps_inference=args.num_diffusion_steps_inference,
+        use_film=args.use_film,
+        num_images_in_input=args.num_images_in_input,
+        use_proprio=args.use_proprio,
+        center_crop=args.center_crop,
+        lora_rank=args.lora_rank,
+        load_in_8bit=False,
+        load_in_4bit=False,
+        unnorm_key=args.unnorm_key,
+    )
+
+    vla = get_vla(cfg)
+    processor = get_processor(cfg)
+    action_head = get_action_head(cfg, llm_dim=vla.llm_dim)
+    proprio_projector = (
+        get_proprio_projector(cfg, llm_dim=vla.llm_dim, proprio_dim=PROPRIO_DIM)
+        if args.use_proprio
+        else None
+    )
+    noisy_action_projector = (
+        get_noisy_action_projector(cfg, llm_dim=vla.llm_dim) if args.use_diffusion else None
+    )
+    logger.info(f"OFT model loaded (NUM_ACTIONS_CHUNK={NUM_ACTIONS_CHUNK}).")
+    return cfg, processor, vla, action_head, proprio_projector, noisy_action_projector
+
+
+def get_proprio_state(robot_interface) -> np.ndarray:
+    """Build the 8-dim proprio state [xyz, euler_xyz, pad, gripper_norm].
+
+    Matches the RLDS `state` layout produced by 3_convert_data_to_rlds.py.
+    """
+    ee_pose = robot_interface.last_eef_pose
+    pos = ee_pose[:3, 3]
+    euler = R.from_matrix(ee_pose[:3, :3]).as_euler("xyz")
+    gripper_width = float(np.asarray(robot_interface.last_gripper_q).flatten()[0])
+    gripper_norm = np.clip(gripper_width / GRIPPER_MAX_WIDTH, 0.0, 1.0)
+    return np.concatenate([pos, euler, [0.0], [gripper_norm]]).astype(np.float64)
+
+
+def predict_action_chunk_oft(
+    cfg, vla, processor, action_head, proprio_projector, noisy_action_projector,
+    image, instruction, proprio_state=None,
+):
+    """Run the OFT VLA and return the predicted chunk as a list of 7-DoF actions."""
+    from experiments.robot.openvla_utils import get_vla_action
+
+    obs = {"full_image": np.asarray(image, dtype=np.uint8)}
+    if cfg.use_proprio:
+        obs["state"] = proprio_state
+    t0 = time.time()
+    actions = get_vla_action(
+        cfg,
+        vla,
+        processor,
+        obs,
+        instruction,
+        action_head=action_head,
+        proprio_projector=proprio_projector,
+        noisy_action_projector=noisy_action_projector,
+        use_film=cfg.use_film,
+    )
+    t1 = time.time()
+    logger.info(f"VLA inference time: {t1 - t0:.4f} seconds (chunk of {len(actions)})")
+    return [np.asarray(a, dtype=np.float64) for a in actions]
+
+
 def build_prompt(instruction: str) -> str:
     """Wrap the raw instruction in the prompt template used during (fine-)tuning."""
     return f"In: What action should the robot take to {instruction.lower()}?\nOut:"
@@ -476,7 +653,18 @@ def main():
 
     # --- VLA + camera ---
     logger.info(f"Loading OpenVLA model '{args.model}'...")
-    processor, vla = load_vla(args.model, args.device)
+    if args.use_oft:
+        if args.device != "cuda:0":
+            logger.warning(
+                "openvla-oft's utilities always use cuda:0; ignoring --device "
+                f"'{args.device}' for the OFT model components."
+            )
+        cfg_oft, processor, vla, action_head, proprio_projector, noisy_action_projector = (
+            load_vla_oft(args)
+        )
+    else:
+        processor, vla = load_vla(args.model, args.device)
+        cfg_oft = action_head = proprio_projector = noisy_action_projector = None
     assert args.unnorm_key in vla.norm_stats, (
         f"--unnorm-key '{args.unnorm_key}' not found in model norm_stats. "
         f"Available keys: {list(vla.norm_stats.keys())}"
@@ -514,25 +702,50 @@ def main():
                 debug_path = os.path.join(args.debug_image_dir, f"step_{step:03d}.jpg")
                 image.save(debug_path)
 
-            # 2. Generate an action with OpenVLA.
-            action = predict_action(
-                processor, vla, image, prompt, args.unnorm_key, args.device
-            )
-            logger.info(
-                f"[step {step:03d}] action="
-                f"{np.array2string(action, precision=3, suppress_small=True)}"
-            )
-
-            # 3. Move the robot using the generated action.
-            apply_vla_action(
-                robot_interface,
-                controller_type,
-                controller_cfg,
-                action,
-                num_steps=args.steps_per_action,
-                max_pos_delta=args.max_pos_delta,
-                max_rot_delta=args.max_rot_delta,
-            )
+            # 2. Generate action(s) with OpenVLA, then 3. move the robot.
+            if args.use_oft:
+                proprio_state = (
+                    get_proprio_state(robot_interface) if args.use_proprio else None
+                )
+                actions = predict_action_chunk_oft(
+                    cfg_oft, vla, processor, action_head, proprio_projector,
+                    noisy_action_projector, image, args.instruction, proprio_state,
+                )
+                if args.num_open_loop_steps is not None:
+                    actions = actions[: args.num_open_loop_steps]
+                for i, action in enumerate(actions):
+                    if camera.quit_requested:
+                        break
+                    logger.info(
+                        f"[step {step:03d}.{i:02d}] action="
+                        f"{np.array2string(action, precision=3, suppress_small=True)}"
+                    )
+                    apply_vla_action(
+                        robot_interface,
+                        controller_type,
+                        controller_cfg,
+                        action,
+                        num_steps=args.steps_per_action,
+                        max_pos_delta=args.max_pos_delta,
+                        max_rot_delta=args.max_rot_delta,
+                    )
+            else:
+                action = predict_action(
+                    processor, vla, image, prompt, args.unnorm_key, args.device
+                )
+                logger.info(
+                    f"[step {step:03d}] action="
+                    f"{np.array2string(action, precision=3, suppress_small=True)}"
+                )
+                apply_vla_action(
+                    robot_interface,
+                    controller_type,
+                    controller_cfg,
+                    action,
+                    num_steps=args.steps_per_action,
+                    max_pos_delta=args.max_pos_delta,
+                    max_rot_delta=args.max_rot_delta,
+                )
 
             # Maintain a roughly fixed control rate.
             elapsed = time.time() - loop_start
