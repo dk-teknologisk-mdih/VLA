@@ -5,3 +5,4 @@ logs/
 runs/
 wandb/
 wandb_key.txt
+__pycache__/
