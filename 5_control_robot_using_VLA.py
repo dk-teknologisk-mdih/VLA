@@ -164,11 +164,15 @@ class RealSenseCamera:
     """
 
     WINDOW_NAME = "VLA camera feed"
+    OVERLAY_FONT = cv2.FONT_HERSHEY_SIMPLEX
+    OVERLAY_FONT_SCALE = 0.6
+    OVERLAY_MARGIN = 10
+    OVERLAY_LINE_HEIGHT = 25
 
     def __init__(
         self,
         width=640,
-        height=480,
+        height=360,
         fps=30,
         warmup_frames=30,
         resize_size=None,
@@ -178,6 +182,8 @@ class RealSenseCamera:
         self.resize_size = resize_size
         self.show_feed = show_feed
         self.overlay_text = overlay_text
+        self._overlay_lines = None  # wrapped lines cache, keyed by frame width
+        self._overlay_lines_width = None
         self.pipeline = rs.pipeline()
         config = rs.config()
         config.enable_stream(rs.stream.color, width, height, rs.format.rgb8, fps)
@@ -212,19 +218,58 @@ class RealSenseCamera:
             if self.show_feed:
                 display = cv2.cvtColor(color_image, cv2.COLOR_RGB2BGR)
                 if self.overlay_text:
-                    y = 25
-                    for line in self.overlay_text.split("\n"):
+                    y = self.OVERLAY_LINE_HEIGHT
+                    for line in self._wrap_overlay_text(display.shape[1]):
                         # Black outline + white text for readability.
-                        cv2.putText(display, line, (10, y), cv2.FONT_HERSHEY_SIMPLEX,
-                                    0.6, (0, 0, 0), 3, cv2.LINE_AA)
-                        cv2.putText(display, line, (10, y), cv2.FONT_HERSHEY_SIMPLEX,
-                                    0.6, (255, 255, 255), 1, cv2.LINE_AA)
-                        y += 25
+                        cv2.putText(display, line, (self.OVERLAY_MARGIN, y), self.OVERLAY_FONT,
+                                    self.OVERLAY_FONT_SCALE, (0, 0, 0), 3, cv2.LINE_AA)
+                        cv2.putText(display, line, (self.OVERLAY_MARGIN, y), self.OVERLAY_FONT,
+                                    self.OVERLAY_FONT_SCALE, (255, 255, 255), 1, cv2.LINE_AA)
+                        y += self.OVERLAY_LINE_HEIGHT
                 cv2.imshow(self.WINDOW_NAME, display)
                 if (cv2.waitKey(1) & 0xFF) == ord("q"):
                     self._quit_requested = True
         if self.show_feed:
             cv2.destroyWindow(self.WINDOW_NAME)
+
+    def _wrap_overlay_text(self, frame_width):
+        """Word-wrap `overlay_text` so every line fits within the frame width.
+
+        The wrapped lines are cached and only recomputed if the frame width changes.
+        Words that are themselves wider than the frame are broken across lines.
+        """
+        if self._overlay_lines is not None and self._overlay_lines_width == frame_width:
+            return self._overlay_lines
+
+        max_width = max(frame_width - 2 * self.OVERLAY_MARGIN, 1)
+
+        def text_width(s):
+            return cv2.getTextSize(s, self.OVERLAY_FONT, self.OVERLAY_FONT_SCALE, 3)[0][0]
+
+        lines = []
+        for paragraph in self.overlay_text.split("\n"):
+            current = ""
+            for word in paragraph.split(" "):
+                candidate = f"{current} {word}" if current else word
+                if text_width(candidate) <= max_width:
+                    current = candidate
+                    continue
+                if current:
+                    lines.append(current)
+                    current = ""
+                # Break words that are too wide for a single line by character.
+                while text_width(word) > max_width and len(word) > 1:
+                    cut = len(word)
+                    while cut > 1 and text_width(word[:cut]) > max_width:
+                        cut -= 1
+                    lines.append(word[:cut])
+                    word = word[cut:]
+                current = word
+            lines.append(current)
+
+        self._overlay_lines = lines
+        self._overlay_lines_width = frame_width
+        return lines
 
     def get_image(self) -> Image.Image:
         with self._lock:
