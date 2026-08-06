@@ -297,7 +297,8 @@ def load_vla(model_name: str, device: str):
 
 
 def build_prompt(instruction: str) -> str:
-    return f"{instruction}"
+    """Wrap the raw instruction in the prompt template used during (fine-)tuning."""
+    return f"In: What action should the robot take to {instruction.lower()}?\nOut:"
 
 
 def predict_action(processor, vla, image, prompt, unnorm_key, device):
