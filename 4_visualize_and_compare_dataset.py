@@ -92,9 +92,37 @@ def _load_pkl_states(pkl_path: str, cam_index: int):
 
     # rgb_frames: (N, num_cams, H, W, 3), BGR uint8 -> RGB for the chosen cam.
     rgb_frames = np.asarray(demo["rgb_frames"])
-    images = rgb_frames[:, cam_index][:, :, :, ::-1]
+    if cam_index is not None:
+        cam_indices = [cam_index]
+    else:
+        cam_indices = list(range(rgb_frames.shape[1]))
 
-    return state, images
+    # --- Subsample to target_hz exactly like 3_convert_data_to_rlds.py ---
+    num_frames = len(state)
+    timestamps = np.asarray(demo["timestamp"], dtype=np.float64).reshape(-1)
+    if target_hz and target_hz > 0:
+        period = 1.0 / target_hz
+        keep = [0]
+        for i in range(1, num_frames):
+            if timestamps[i] - timestamps[keep[-1]] >= period:
+                keep.append(i)
+    else:
+        keep = list(range(num_frames))
+    keep = np.asarray(keep, dtype=np.int64)
+    # The converter stores one step per retained-frame PAIR (cur -> next), so
+    # the last retained frame has no step of its own.
+    cur = keep[:-1]
+    if len(cur) < num_frames:
+        print(
+            f"  Subsampled pkl from {num_frames} to {len(cur)} frames "
+            f"(~{target_hz} Hz) to match the RLDS conversion."
+        )
+
+    # BGR -> RGB per camera, one view per camera.
+    views = [
+        (f"pkl cam {c}", rgb_frames[cur, c][:, :, :, ::-1]) for c in cam_indices
+    ]
+    return state[cur], views
 
 
 def _get_rlds_episode_lengths(dataset_name: str, builder_dir: str, data_dir: str = None):
@@ -457,8 +485,11 @@ def main() -> None:
         help="Which RLDS episode to compare against (compare mode only).",
     )
     parser.add_argument(
-        "--cam-index", type=int, default=0,
-        help="Which camera in the pkl rgb_frames to display (default: 0).",
+    parser.add_argument(
+        "--target-hz", type=float, default=5.0,
+        help="Subsampling frequency used when the RLDS dataset was built "
+             "(must match the --target-hz passed to 3_convert_data_to_rlds.py; "
+             "default: 5.0). Set <= 0 if the dataset kept every frame.",
     )
     args = parser.parse_args()
 
