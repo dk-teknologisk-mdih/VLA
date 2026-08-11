@@ -20,10 +20,12 @@ Backends:
               --use-quantization.
 
 Assumed dataset schema (produced by 3_convert_data_to_rlds.py):
-  observation.image  → primary RGB camera   ("image" key, HxWx3 uint8)
-  observation.state  → 8-dim POS_EULER      [xyz(3), euler_rpy(3), pad(1), gripper(1)]
-  action             → 7-dim EEF_POS        [dxyz(3), d_euler_rpy(3), gripper(1)]
-  language_instruction → str (per step)
+  observation.image        → primary RGB camera   ("image" key, HxWx3 uint8)
+  observation.wrist_image  → wrist RGB camera     (optional; present when the
+                             dataset was built with --wrist-cam-index)
+  observation.state        → 8-dim POS_EULER      [xyz(3), euler_rpy(3), pad(1), gripper(1)]
+  action                   → 7-dim EEF_POS        [dxyz(3), d_euler_rpy(3), gripper(1)]
+  language_instruction     → str (per step)
 
 Examples:
     # Basic single-GPU run:
@@ -94,11 +96,20 @@ def _dataset_in_file(dataset_name: str, file: Path) -> bool:
     return f'"{dataset_name}"' in file.read_text()
 
 
-def _register_in_configs(dataset_name: str, configs_file: Path, dry_run: bool) -> None:
+def _dataset_has_wrist_image(dataset_dir: Path) -> bool:
+    """Check the prepared TFDS dataset's features for a 'wrist_image' observation."""
+    for features_file in dataset_dir.rglob("features.json"):
+        if '"wrist_image"' in features_file.read_text():
+            return True
+    return False
+
+
+def _register_in_configs(dataset_name: str, configs_file: Path, dry_run: bool, has_wrist: bool) -> None:
     """Append an entry to OXE_DATASET_CONFIGS for the given dataset name."""
+    wrist_key = '"wrist_image"' if has_wrist else "None"
     entry = textwrap.dedent(f"""
     "{dataset_name}": {{
-        "image_obs_keys": {{"primary": "image", "secondary": None, "wrist": None}},
+        "image_obs_keys": {{"primary": "image", "secondary": None, "wrist": {wrist_key}}},
         "depth_obs_keys": {{"primary": None, "secondary": None, "wrist": None}},
         "state_obs_keys": ["state"],
         "state_encoding": StateEncoding.POS_EULER,
@@ -193,15 +204,29 @@ def _register_in_mixtures(dataset_name: str, mixtures_file: Path, dry_run: bool)
         print(f"  [mixtures.py] Registered mixture '{dataset_name}'.")
 
 
-def register_dataset(dataset_name: str, paths: dict, dry_run: bool) -> None:
+def register_dataset(dataset_name: str, paths: dict, dry_run: bool, has_wrist: bool) -> None:
     """Register the dataset in all three backend config files if needed."""
     any_added = False
 
     if not _dataset_in_file(dataset_name, paths["configs"]):
-        _register_in_configs(dataset_name, paths["configs"], dry_run)
+        _register_in_configs(dataset_name, paths["configs"], dry_run, has_wrist)
         any_added = True
     else:
         print(f"  [configs.py]   '{dataset_name}' already registered – skipping.")
+        if has_wrist:
+            # The entry may predate the wrist camera. Check that the existing
+            # registration actually maps the wrist view; otherwise it would be
+            # silently dropped during fine-tuning.
+            src = paths["configs"].read_text()
+            entry_start = src.index(f'"{dataset_name}"')
+            entry_src = src[entry_start : src.index("}", entry_start)]
+            if '"wrist": "wrist_image"' not in entry_src:
+                print(
+                    f"  WARNING: '{dataset_name}' is registered with \"wrist\": None but the "
+                    "dataset contains 'wrist_image'.\n"
+                    f"  Edit {paths['configs']} and set \"wrist\": \"wrist_image\" for this entry, "
+                    "or the wrist view will be ignored."
+                )
 
     if not _dataset_in_file(dataset_name, paths["transforms"]):
         _register_in_transforms(dataset_name, paths["transforms"], dry_run)
@@ -348,7 +373,8 @@ def parse_args() -> argparse.Namespace:
         "--num-images-in-input",
         type=int,
         default=1,
-        help="[OFT] Number of camera images per step (1 = primary only, 2 = + wrist). Default: 1.",
+        help="[OFT] Number of camera images per step (1 = primary only, 2 = + wrist). "
+             "Use 2 for datasets built with 3_convert_data_to_rlds.py --wrist-cam-index. Default: 1.",
     )
     parser.add_argument(
         "--no-proprio",
@@ -487,6 +513,24 @@ def main() -> None:
         )
     print(f"[1/3] Dataset found at: {dataset_dir}")
 
+    # Detect whether the dataset contains a wrist camera view.
+    has_wrist = _dataset_has_wrist_image(dataset_dir)
+    if has_wrist:
+        print("      Dataset contains a 'wrist_image' observation.")
+    if args.use_oft:
+        if args.num_images_in_input > 1 and not has_wrist:
+            sys.exit(
+                f"ERROR: --num-images-in-input {args.num_images_in_input} requires a wrist camera, "
+                "but the dataset has no 'wrist_image' observation.\n"
+                "Rebuild it with 3_convert_data_to_rlds.py --wrist-cam-index 1."
+            )
+        if args.num_images_in_input == 1 and has_wrist:
+            print(
+                "WARNING: dataset contains 'wrist_image' but --num-images-in-input is 1 – "
+                "the wrist view will be IGNORED during fine-tuning. "
+                "Pass --num-images-in-input 2 to use it."
+            )
+
     # ------------------------------------------------------------------
     # 2. Validate backend submodule
     # ------------------------------------------------------------------
@@ -506,7 +550,7 @@ def main() -> None:
         print("[2/3] Skipping dataset registration (--skip-register).")
     else:
         print(f"[2/3] Registering dataset with the {backend} data pipeline ...")
-        register_dataset(args.dataset_name, paths, dry_run=args.dry_run)
+        register_dataset(args.dataset_name, paths, dry_run=args.dry_run, has_wrist=has_wrist)
 
     # ------------------------------------------------------------------
     # 4. Build and launch the torchrun command
