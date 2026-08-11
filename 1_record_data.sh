@@ -347,9 +347,10 @@ run_blocking "reset-joints" "$DEOXYS_EXAMPLES_DIR" "python reset_robot_joints.py
 # # 2. Reset (open) the gripper.
 # run_blocking "reset-gripper" "$OT_DIR" "python reset_gripper.py"
 
-# 3. Start the cameras (needs a few seconds to reset/enumerate the RealSense devices).
+# 3. Start the cameras (needs a few seconds to reset/enumerate the RealSense
+#    devices; robot_camera.py additionally staggers each camera process by 5 s).
 launch "cameras" "$OT_DIR" "python robot_camera.py"
-sleep 5
+sleep 12
 
 # Stop the recording scripts on Ctrl+C / termination of THIS script too.
 trap 'stop_recording' INT TERM
