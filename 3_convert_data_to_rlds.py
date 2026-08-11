@@ -21,8 +21,10 @@ Output:
     expected by OpenVLA:
         steps:
             observation:
-                image  -> (image_size, image_size, 3) uint8 RGB, primary camera
-                state  -> (8,) float32 [xyz(3), euler_rpy(3), pad(1), gripper(1)]
+                image       -> (image_size, image_size, 3) uint8 RGB, primary camera
+                wrist_image -> (image_size, image_size, 3) uint8 RGB, wrist camera
+                               (only when --wrist-cam-index is given)
+                state       -> (8,) float32 [xyz(3), euler_rpy(3), pad(1), gripper(1)]
             action     -> (7,) float32 [dxyz(3), d_euler_rpy(3), gripper(1)]
             discount / reward / is_first / is_last / is_terminal
             language_instruction (str, provided via --instruction)
@@ -76,6 +78,7 @@ CONFIG = {
     "instructions": [],
     "image_size": 256,
     "cam_index": 0,
+    "wrist_cam_index": None,  # None -> no wrist_image in the dataset
     "flip_gripper": False,
     "target_hz": 5.0,
 }
@@ -136,6 +139,7 @@ def _build_steps(demo: dict) -> list:
     # instruction augmentation when multiple synonyms are supplied.
     instruction = random.choice(CONFIG["instructions"])
     cam_index = CONFIG["cam_index"]
+    wrist_cam_index = CONFIG["wrist_cam_index"]
     img_size = CONFIG["image_size"]
     flip_gripper = CONFIG["flip_gripper"]
     target_hz = CONFIG["target_hz"]
@@ -149,6 +153,15 @@ def _build_steps(demo: dict) -> list:
     gripper_state = np.asarray(demo["gripper_state"]).reshape(-1)  # (N,)
     eef_pose = np.asarray(demo["eef_pose"], dtype=np.float64)  # (N, 4, 4)
     rgb_frames = demo["rgb_frames"]  # (N, num_cams, H, W, 3), BGR uint8
+
+    num_cams_avail = rgb_frames.shape[1]
+    needed = max(cam_index, wrist_cam_index if wrist_cam_index is not None else 0)
+    if num_cams_avail <= needed:
+        raise ValueError(
+            f"Demo only has {num_cams_avail} camera(s) but cam_index={cam_index}"
+            + (f", wrist_cam_index={wrist_cam_index}" if wrist_cam_index is not None else "")
+            + " was requested. Was this demo recorded before the wrist camera was added?"
+        )
 
     # --- Subsample the ~60 Hz recording down to target_hz via timestamps ---
     if target_hz and target_hz > 0:
@@ -201,12 +214,19 @@ def _build_steps(demo: dict) -> list:
         # BGR -> RGB, then resize to the square resolution OpenVLA expects.
         frame = rgb_frames[i, cam_index][:, :, ::-1]
         image = cv2.resize(frame, (img_size, img_size), interpolation=cv2.INTER_AREA)
+        observation = {
+            "image": np.ascontiguousarray(image, dtype=np.uint8),
+            "state": state[k],
+        }
+        if wrist_cam_index is not None:
+            wrist_frame = rgb_frames[i, wrist_cam_index][:, :, ::-1]
+            wrist_image = cv2.resize(
+                wrist_frame, (img_size, img_size), interpolation=cv2.INTER_AREA
+            )
+            observation["wrist_image"] = np.ascontiguousarray(wrist_image, dtype=np.uint8)
         steps.append(
             {
-                "observation": {
-                    "image": np.ascontiguousarray(image, dtype=np.uint8),
-                    "state": state[k],
-                },
+                "observation": observation,
                 "action": action[k],
                 "discount": np.float32(1.0),
                 "reward": np.float32(1.0 if k == num_steps - 1 else 0.0),
@@ -231,6 +251,26 @@ def _make_builder_class():
 
         def _info(self) -> "tfds.core.DatasetInfo":
             img = CONFIG["image_size"]
+            observation_features = {
+                "image": tfds.features.Image(
+                    shape=(img, img, 3),
+                    dtype=np.uint8,
+                    encoding_format="jpeg",
+                    doc="Primary camera RGB observation.",
+                ),
+                "state": tfds.features.Tensor(
+                    shape=(STATE_DIM,),
+                    dtype=np.float32,
+                    doc="EEF xyz (3), euler rpy (3), pad (1), gripper (1).",
+                ),
+            }
+            if CONFIG["wrist_cam_index"] is not None:
+                observation_features["wrist_image"] = tfds.features.Image(
+                    shape=(img, img, 3),
+                    dtype=np.uint8,
+                    encoding_format="jpeg",
+                    doc="Wrist camera RGB observation.",
+                )
             return tfds.core.DatasetInfo(
                 builder=self,
                 description=(
@@ -242,19 +282,7 @@ def _make_builder_class():
                         "steps": tfds.features.Dataset(
                             {
                                 "observation": tfds.features.FeaturesDict(
-                                    {
-                                        "image": tfds.features.Image(
-                                            shape=(img, img, 3),
-                                            dtype=np.uint8,
-                                            encoding_format="jpeg",
-                                            doc="Primary camera RGB observation.",
-                                        ),
-                                        "state": tfds.features.Tensor(
-                                            shape=(STATE_DIM,),
-                                            dtype=np.float32,
-                                            doc="EEF xyz (3), euler rpy (3), pad (1), gripper (1).",
-                                        ),
-                                    }
+                                    observation_features
                                 ),
                                 "action": tfds.features.Tensor(
                                     shape=(ACTION_DIM,),
@@ -368,6 +396,14 @@ def main() -> None:
         help="Which camera in rgb_frames to use as the primary image (default: 0).",
     )
     parser.add_argument(
+        "--wrist-cam-index",
+        type=int,
+        default=None,
+        help="Which camera in rgb_frames to store as the wrist image "
+        "(observation key 'wrist_image', typically 1). Omit for "
+        "single-camera datasets recorded without a wrist camera.",
+    )
+    parser.add_argument(
         "--target-hz",
         type=float,
         default=5.0,
@@ -428,6 +464,7 @@ def main() -> None:
             "instructions": instructions,
             "image_size": args.image_size,
             "cam_index": args.cam_index,
+            "wrist_cam_index": args.wrist_cam_index,
             "flip_gripper": args.flip_gripper,
             "target_hz": args.target_hz,
         }
