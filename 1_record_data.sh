@@ -25,6 +25,8 @@ NAME=""
 START_SEQ=1
 KILL_WINDOWS=true
 
+export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
+
 usage() {
     cat <<EOF
 Usage: $(basename "$0") --name <recording_name> [--start-seq <N>] [--no-kill-windows]
