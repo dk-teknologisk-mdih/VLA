@@ -10,8 +10,10 @@ It shows, in a single interactive matplotlib window:
     1. Seven line graphs overlaying the pkl-derived and RLDS values:
        end-effector position (x, y, z), rotation (roll, pitch, yaw), and gripper.
     2. An interactive slider to select the frame/timestamp.
-    3. The camera image at the selected frame, for both the pkl and the RLDS
-       episode, shown side by side.
+    3. The camera images at the selected frame, for both the pkl and the RLDS
+       episode, shown side by side. All camera views are shown (every camera
+       in the pkl's rgb_frames and every image key in the RLDS observation,
+       e.g. 'image' and 'wrist_image').
 
 Example:
     python visualize_dataset.py \
@@ -64,15 +66,21 @@ def _ensure_easydict_importable() -> None:
     sys.modules["easydict"] = stub
 
 
-def _load_pkl_states(pkl_path: str, cam_index: int):
-    """Load the pkl and derive (state7, images).
+def _load_pkl_states(pkl_path: str, cam_index=None, target_hz: float = 5.0):
+    """Load the pkl and derive (state7, views).
+
+    The frames are subsampled to ``target_hz`` using the recorded timestamps
+    with EXACTLY the same logic as 3_convert_data_to_rlds.py, so the result
+    aligns one-to-one with the RLDS episode built from this pkl. Pass
+    ``target_hz <= 0`` to keep every frame (for datasets built that way).
 
     Returns
     -------
     state : (N, 7) float64
         [x, y, z, roll, pitch, yaw, gripper] mirroring the RLDS state layout.
-    images : (N, H, W, 3) uint8, RGB
-        Camera frames for ``cam_index``.
+    views : list of (label, (N, H, W, 3) uint8 RGB)
+        One entry per camera in ``rgb_frames``, or a single entry if
+        ``cam_index`` is given.
     """
     from scipy.spatial.transform import Rotation as R
 
@@ -90,7 +98,7 @@ def _load_pkl_states(pkl_path: str, cam_index: int):
         [eef_pos, euler, gripper_norm[:, None]], axis=1
     )  # (N, 7)
 
-    # rgb_frames: (N, num_cams, H, W, 3), BGR uint8 -> RGB for the chosen cam.
+    # rgb_frames: (N, num_cams, H, W, 3), BGR uint8.
     rgb_frames = np.asarray(demo["rgb_frames"])
     if cam_index is not None:
         cam_indices = [cam_index]
@@ -184,14 +192,18 @@ def _select_episode_by_length(lengths, target_length: int) -> int:
         print(f"Please pick one of the matching indices: {matches}")
 
 
-def _load_rlds_states(dataset_name: str, episode_index: int, builder_dir: str, data_dir: str = None):
-    """Load the requested RLDS episode and derive (state7, images).
+def _load_rlds_states(dataset_name: str, episode_index: int, builder_dir: str, data_dir: str = None, cam_index=None):
+    """Load the requested RLDS episode and derive (state7, views).
 
     Returns
     -------
     state : (N, 7) float64
         [x, y, z, roll, pitch, yaw, gripper] from observation.state[:6] + [7].
-    images : (N, H, W, 3) uint8, RGB
+    views : list of (label, (N, H, W, 3) uint8 RGB)
+        One entry per image-typed key in the observation (e.g. 'image',
+        'wrist_image'). If ``cam_index`` is given, only the corresponding
+        view is returned (cam 0 -> 'image', cam 1 -> 'wrist_image', matching
+        the 3_convert_data_to_rlds.py camera mapping).
     """
     import tensorflow_datasets as tfds
 
@@ -212,14 +224,35 @@ def _load_rlds_states(dataset_name: str, episode_index: int, builder_dir: str, d
         )
 
     states = []
-    images = []
+    images = {}  # key -> list of frames
     for step in episode["steps"]:
-        full_state = step["observation"]["state"].numpy()  # (8,)
+        obs = step["observation"]
+        full_state = obs["state"].numpy()  # (8,)
         # [x, y, z, roll, pitch, yaw, gripper]; index 6 is pad, 7 is gripper.
         states.append(np.concatenate([full_state[:6], full_state[7:8]]))
-        images.append(step["observation"]["image"].numpy())  # already RGB
+        # Collect every image-typed observation key (already RGB).
+        for key in obs:
+            if key == "state":
+                continue
+            arr = obs[key].numpy()
+            if isinstance(arr, np.ndarray) and arr.dtype == np.uint8 and arr.ndim == 3:
+                images.setdefault(key, []).append(arr)
 
-    return np.asarray(states, dtype=np.float64), np.asarray(images)
+    # Put the primary 'image' first, then the rest alphabetically.
+    keys = sorted(images, key=lambda k: (k != "image", k))
+    if cam_index is not None:
+        # Mapping used by 3_convert_data_to_rlds.py: cam 0 -> 'image',
+        # cam 1 -> 'wrist_image'.
+        wanted = "image" if cam_index == 0 else "wrist_image"
+        if wanted in keys:
+            keys = [wanted]
+        else:
+            print(
+                f"[warn] RLDS observation has no '{wanted}' key for "
+                f"cam-index {cam_index}; showing all views."
+            )
+    views = [(f"rlds {k}", np.asarray(images[k])) for k in keys]
+    return np.asarray(states, dtype=np.float64), views
 
 
 def _load_all_rlds_actions(dataset_name: str, builder_dir: str, data_dir: str = None):
@@ -266,7 +299,7 @@ def _load_all_rlds_actions(dataset_name: str, builder_dir: str, data_dir: str = 
     )
 
 
-def visualize(pkl_state, pkl_images, rlds_state, rlds_images):
+def visualize(pkl_state, pkl_views, rlds_state, rlds_views):
     import matplotlib
 
     # The default backend may be the non-interactive "Agg" (e.g. in headless
@@ -300,14 +333,18 @@ def visualize(pkl_state, pkl_images, rlds_state, rlds_images):
 
     frames = np.arange(max(n_pkl, n_rlds))
 
+    n_img_rows = max(len(pkl_views), len(rlds_views), 1)
+
     fig = plt.figure(figsize=(16, 9))
-    fig.subplots_adjust(bottom=0.12, hspace=0.5, wspace=0.3)
-    gs = fig.add_gridspec(3, 4)
+    fig.subplots_adjust(bottom=0.12, top=0.95)
+    outer = fig.add_gridspec(2, 1, height_ratios=[1.1, 1.0], hspace=0.35)
+    gs_plots = outer[0].subgridspec(2, 4, hspace=0.5, wspace=0.3)
+    gs_imgs = outer[1].subgridspec(n_img_rows, 2, hspace=0.25, wspace=0.05)
 
     # --- Seven line plots (positions, rotations, gripper). ---
     cursor_lines = []
     for k, label in enumerate(STATE_LABELS):
-        ax = fig.add_subplot(gs[k // 4, k % 4])
+        ax = fig.add_subplot(gs_plots[k // 4, k % 4])
         ax.plot(frames[:n_pkl], pkl_state[:, k], label="pkl", color="C0")
         ax.plot(
             frames[:n_rlds], rlds_state[:, k], label="rlds",
@@ -319,16 +356,15 @@ def visualize(pkl_state, pkl_images, rlds_state, rlds_images):
         if k == 0:
             ax.legend(loc="upper right", fontsize="small")
 
-    # --- Two image axes (pkl vs rlds). ---
-    ax_pkl_img = fig.add_subplot(gs[1, 3])
-    ax_pkl_img.set_title("pkl image")
-    ax_pkl_img.axis("off")
-    pkl_im = ax_pkl_img.imshow(pkl_images[0])
-
-    ax_rlds_img = fig.add_subplot(gs[2, 3])
-    ax_rlds_img.set_title("rlds image")
-    ax_rlds_img.axis("off")
-    rlds_im = ax_rlds_img.imshow(rlds_images[0])
+    # --- Image axes: one row per view, pkl column on the left, rlds on the
+    # right. ---
+    img_artists = []  # (imshow artist, (N, H, W, 3) array)
+    for col, views in enumerate((pkl_views, rlds_views)):
+        for row, (label, imgs) in enumerate(views):
+            ax = fig.add_subplot(gs_imgs[row, col])
+            ax.set_title(label, fontsize=9)
+            ax.axis("off")
+            img_artists.append((ax.imshow(imgs[0]), imgs))
 
     # --- Slider to scrub through frames. ---
     ax_slider = fig.add_axes((0.15, 0.03, 0.7, 0.03))
@@ -340,8 +376,8 @@ def visualize(pkl_state, pkl_images, rlds_state, rlds_images):
         idx = int(slider.val)
         for line in cursor_lines:
             line.set_xdata([idx, idx])
-        pkl_im.set_data(pkl_images[min(idx, n_pkl - 1)])
-        rlds_im.set_data(rlds_images[min(idx, n_rlds - 1)])
+        for im, imgs in img_artists:
+            im.set_data(imgs[min(idx, len(imgs) - 1)])
         fig.canvas.draw_idle()
 
     slider.on_changed(update)
@@ -485,6 +521,11 @@ def main() -> None:
         help="Which RLDS episode to compare against (compare mode only).",
     )
     parser.add_argument(
+        "--cam-index", type=int, default=None,
+        help="Show only this camera: pkl rgb_frames[cam] and the matching "
+             "RLDS view (0 -> 'image', 1 -> 'wrist_image'). "
+             "Default: show all views.",
+    )
     parser.add_argument(
         "--target-hz", type=float, default=5.0,
         help="Subsampling frequency used when the RLDS dataset was built "
@@ -528,8 +569,11 @@ def main() -> None:
     # Compare mode: pkl vs RLDS side-by-side.
     # -----------------------------------------------------------------------
     print(f"Loading pkl: {args.pkl}")
-    pkl_state, pkl_images = _load_pkl_states(args.pkl, args.cam_index)
-    print(f"  pkl frames: {len(pkl_state)}")
+    pkl_state, pkl_views = _load_pkl_states(args.pkl, args.cam_index, args.target_hz)
+    print(
+        f"  pkl frames: {len(pkl_state)}, "
+        f"views: {[label for label, _ in pkl_views]}"
+    )
 
     episode_index = args.episode_index
     if episode_index is None:
@@ -542,12 +586,16 @@ def main() -> None:
     print(
         f"Loading RLDS episode {episode_index} from '{args.rlds_dataset}'..."
     )
-    rlds_state, rlds_images = _load_rlds_states(
-        args.rlds_dataset, episode_index, args.rlds_builder_dir, args.rlds_data_dir
+    rlds_state, rlds_views = _load_rlds_states(
+        args.rlds_dataset, episode_index, args.rlds_builder_dir,
+        args.rlds_data_dir, args.cam_index,
     )
-    print(f"  rlds frames: {len(rlds_state)}")
+    print(
+        f"  rlds frames: {len(rlds_state)}, "
+        f"views: {[label for label, _ in rlds_views]}"
+    )
 
-    visualize(pkl_state, pkl_images, rlds_state, rlds_images)
+    visualize(pkl_state, pkl_views, rlds_state, rlds_views)
 
 
 if __name__ == "__main__":
