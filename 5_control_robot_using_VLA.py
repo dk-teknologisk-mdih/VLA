@@ -68,6 +68,7 @@ import numpy as np
 import cv2
 import pyrealsense2 as rs
 import torch
+import yaml
 from PIL import Image
 from scipy.spatial.transform import Rotation as R
 from transformers import AutoConfig, AutoImageProcessor, AutoModelForVision2Seq, AutoProcessor
@@ -118,9 +119,10 @@ def parse_args():
     parser.add_argument(
         "--steps-per-action",
         type=int,
-        default=10,
+        default=4,
         help="Number of deoxys control cycles used to realize a single VLA action "
-        "(default: 10, i.e. ~0.5 s at the 20 Hz deoxys policy rate).",
+        "(default: 4, i.e. ~0.2 s at the 20 Hz deoxys policy rate, matching the "
+        "5 Hz action rate of datasets built with 3_convert_data_to_rlds.py).",
     )
     parser.add_argument(
         "--max-pos-delta",
@@ -144,6 +146,26 @@ def parse_args():
     parser.add_argument("--camera-width", type=int, default=640)
     parser.add_argument("--camera-height", type=int, default=360)
     parser.add_argument("--camera-fps", type=int, default=30)
+    parser.add_argument(
+        "--camera-config",
+        type=str,
+        default="config/camera.yaml",
+        help="Recording camera config providing robot_cam_serial_numbers "
+        "(cam_0 = primary, cam_1 = wrist), so inference uses the same physical "
+        "cameras as data recording. Default: config/camera.yaml.",
+    )
+    parser.add_argument(
+        "--camera-serial",
+        type=str,
+        default=None,
+        help="Serial number of the primary camera (overrides cam_0 from --camera-config).",
+    )
+    parser.add_argument(
+        "--wrist-camera-serial",
+        type=str,
+        default=None,
+        help="Serial number of the wrist camera (overrides cam_1 from --camera-config).",
+    )
     parser.add_argument(
         "--train-image-size",
         type=int,
@@ -205,7 +227,10 @@ def parse_args():
         "--num-images-in-input",
         type=int,
         default=1,
-        help="[OFT] Number of camera images per step (1 = primary only). Default: 1.",
+        help="[OFT] Number of camera images per step (1 = primary only, 2 = + wrist). "
+        "With 2, the wrist camera (cam_1 in --camera-config) is opened and fed to "
+        "the model as 'wrist_image', matching datasets built with "
+        "3_convert_data_to_rlds.py --wrist-cam-index. Default: 1.",
     )
     parser.add_argument(
         "--lora-rank",
@@ -232,7 +257,18 @@ def parse_args():
         help="[OFT] Number of actions from each predicted chunk to execute open-loop "
         "before re-querying the policy. Default: the full chunk (NUM_ACTIONS_CHUNK).",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.num_images_in_input > 1 and not args.use_oft:
+        parser.error(
+            "--num-images-in-input > 1 requires --use-oft: the base OpenVLA model "
+            "only supports a single camera image."
+        )
+    if args.num_images_in_input > 2:
+        parser.error(
+            "--num-images-in-input > 2 is not supported: this setup has one primary "
+            "and one wrist camera (see config/camera.yaml)."
+        )
+    return args
 
 
 # ---------------------------------------------------------------------------
@@ -244,6 +280,11 @@ class RealSenseCamera:
     A background thread continuously drains the pipeline (so frames are never
     stale) and optionally shows a live feed window with `overlay_text` drawn
     on it. All OpenCV GUI calls are confined to that single thread.
+
+    `serial_number` binds the instance to a specific device (matching the
+    recording setup in openteach, which selects cameras by serial). When a
+    `wrist_camera` (another RealSenseCamera with show_feed=False) is given,
+    its latest frame is shown side-by-side in the live feed window.
     """
 
     WINDOW_NAME = "VLA camera feed"
@@ -261,14 +302,19 @@ class RealSenseCamera:
         resize_size=None,
         show_feed=True,
         overlay_text=None,
+        serial_number=None,
+        wrist_camera=None,
     ):
         self.resize_size = resize_size
         self.show_feed = show_feed
         self.overlay_text = overlay_text
+        self.wrist_camera = wrist_camera
         self._overlay_lines = None  # wrapped lines cache, keyed by frame width
         self._overlay_lines_width = None
         self.pipeline = rs.pipeline()
         config = rs.config()
+        if serial_number is not None:
+            config.enable_device(str(serial_number))
         config.enable_stream(rs.stream.color, width, height, rs.format.rgb8, fps)
         self.pipeline.start(config)
         # Discard initial frames so auto-exposure / white-balance can settle.
@@ -300,6 +346,17 @@ class RealSenseCamera:
                 self._latest_frame = color_image
             if self.show_feed:
                 display = cv2.cvtColor(color_image, cv2.COLOR_RGB2BGR)
+                if self.wrist_camera is not None:
+                    wrist_frame = self.wrist_camera.latest_frame
+                    if wrist_frame is not None:
+                        wrist_display = cv2.cvtColor(wrist_frame, cv2.COLOR_RGB2BGR)
+                        if wrist_display.shape[0] != display.shape[0]:
+                            scale = display.shape[0] / wrist_display.shape[0]
+                            wrist_display = cv2.resize(
+                                wrist_display,
+                                (int(round(wrist_display.shape[1] * scale)), display.shape[0]),
+                            )
+                        display = np.hstack([display, wrist_display])
                 if self.overlay_text:
                     y = self.OVERLAY_LINE_HEIGHT
                     for line in self._wrap_overlay_text(display.shape[1]):
@@ -353,6 +410,12 @@ class RealSenseCamera:
         self._overlay_lines = lines
         self._overlay_lines_width = frame_width
         return lines
+
+    @property
+    def latest_frame(self):
+        """Latest raw RGB frame (copy), or None if none captured yet."""
+        with self._lock:
+            return None if self._latest_frame is None else self._latest_frame.copy()
 
     def get_image(self) -> Image.Image:
         with self._lock:
@@ -421,6 +484,15 @@ def load_vla(model_name: str, device: str):
     if os.path.isfile(stats_path):
         with open(stats_path, "r") as f:
             vla.norm_stats = json.load(f)
+    elif os.path.isdir(model_name):
+        # A local fine-tuned checkpoint without its stats file would silently
+        # un-normalize with the base model's stats (e.g. bridge_orig) -> wrong actions.
+        raise FileNotFoundError(
+            f"'{stats_path}' not found. A fine-tuned checkpoint must include the "
+            "dataset_statistics.json saved during training, otherwise actions are "
+            "un-normalized with the base model's statistics. Copy it from the "
+            "fine-tuning run directory into the checkpoint directory."
+        )
     return processor, vla
 
 
@@ -440,7 +512,31 @@ def load_vla_oft(args):
         get_proprio_projector,
         get_vla,
     )
-    from prismatic.vla.constants import NUM_ACTIONS_CHUNK, PROPRIO_DIM
+    from prismatic.vla.constants import (
+        ACTION_PROPRIO_NORMALIZATION_TYPE,
+        NUM_ACTIONS_CHUNK,
+        PROPRIO_DIM,
+        ROBOT_PLATFORM,
+    )
+
+    # openvla-oft selects these constants by substring-matching sys.argv at import
+    # time (see openvla-oft/prismatic/vla/constants.py). Fine-tuning in this repo
+    # uses the LIBERO fallback (BOUNDS_Q99, chunk=8, proprio_dim=8); if the
+    # inference command line contains "aloha"/"bridge", actions would be
+    # un-normalized with the wrong scheme. Verify with
+    # check_train_inference_consistency.py.
+    logger.info(
+        f"OFT constants (selected from sys.argv, platform={ROBOT_PLATFORM}): "
+        f"NUM_ACTIONS_CHUNK={NUM_ACTIONS_CHUNK}, PROPRIO_DIM={PROPRIO_DIM}, "
+        f"normalization={ACTION_PROPRIO_NORMALIZATION_TYPE.value}"
+    )
+    if ROBOT_PLATFORM != "LIBERO":
+        logger.warning(
+            f"OFT platform '{ROBOT_PLATFORM}' detected from the command line, but "
+            "fine-tuning with 6_finetune_openvla.py uses the LIBERO fallback "
+            "constants. Un-normalization will NOT match training! Remove "
+            "'aloha'/'bridge' substrings from the command line."
+        )
 
     if not (args.use_l1_regression or args.use_diffusion):
         logger.info("--use-oft given without --use-l1-regression/--use-diffusion; "
@@ -448,7 +544,7 @@ def load_vla_oft(args):
         args.use_l1_regression = True
 
     cfg = SimpleNamespace(
-        pretrained_checkpoint=args.model,
+        pretrained_checkpoint=os.path.abspath(args.model),
         use_l1_regression=args.use_l1_regression,
         use_diffusion=args.use_diffusion,
         num_diffusion_steps_train=args.num_diffusion_steps_train,
@@ -463,7 +559,15 @@ def load_vla_oft(args):
         unnorm_key=args.unnorm_key,
     )
 
-    vla = get_vla(cfg)
+    # get_vla() syncs modeling_prismatic.py / configuration_prismatic.py into the
+    # checkpoint by walking "./prismatic/" relative to the CWD, so it must run
+    # from inside openvla-oft/ (where that package lives) to find them.
+    cwd = os.getcwd()
+    os.chdir(os.path.join(_SCRIPT_DIR, "openvla-oft"))
+    try:
+        vla = get_vla(cfg)
+    finally:
+        os.chdir(cwd)
     processor = get_processor(cfg)
     action_head = get_action_head(cfg, llm_dim=vla.llm_dim)
     proprio_projector = (
@@ -493,12 +597,14 @@ def get_proprio_state(robot_interface) -> np.ndarray:
 
 def predict_action_chunk_oft(
     cfg, vla, processor, action_head, proprio_projector, noisy_action_projector,
-    image, instruction, proprio_state=None,
+    image, instruction, proprio_state=None, wrist_image=None,
 ):
     """Run the OFT VLA and return the predicted chunk as a list of 7-DoF actions."""
     from experiments.robot.openvla_utils import get_vla_action
 
     obs = {"full_image": np.asarray(image, dtype=np.uint8)}
+    if wrist_image is not None:
+        obs["wrist_image"] = np.asarray(wrist_image, dtype=np.uint8)
     if cfg.use_proprio:
         obs["state"] = proprio_state
     t0 = time.time()
@@ -516,6 +622,21 @@ def predict_action_chunk_oft(
     t1 = time.time()
     logger.info(f"VLA inference time: {t1 - t0:.4f} seconds (chunk of {len(actions)})")
     return [np.asarray(a, dtype=np.float64) for a in actions]
+
+
+def load_camera_serials(camera_config_path):
+    """Read `robot_cam_serial_numbers` from the recording camera config.
+
+    Returns a (possibly empty) list of serial strings ordered as during data
+    recording: cam_0 = primary/static camera, cam_1 = wrist camera.
+    """
+    try:
+        with open(camera_config_path, "r") as f:
+            cam_cfg = yaml.safe_load(f)
+        return [str(s) for s in cam_cfg.get("robot_cam_serial_numbers", [])]
+    except Exception as e:
+        logger.warning(f"Could not read camera config '{camera_config_path}': {e}")
+        return []
 
 
 def build_prompt(instruction: str) -> str:
@@ -672,6 +793,36 @@ def main():
     prompt = build_prompt(args.instruction)
     logger.info(f"Prompt: {prompt!r}")
 
+    # --- Cameras (serials match the recording setup, see config/camera.yaml) ---
+    use_wrist_camera = args.use_oft and args.num_images_in_input >= 2
+    serials = load_camera_serials(args.camera_config)
+    primary_serial = args.camera_serial or (serials[0] if serials else None)
+    wrist_serial = args.wrist_camera_serial or (serials[1] if len(serials) > 1 else None)
+    if primary_serial is None:
+        logger.warning(
+            "No primary camera serial found; using the first available device. "
+            "This may not be the camera used during data recording!"
+        )
+    if use_wrist_camera and wrist_serial is None:
+        raise RuntimeError(
+            "--num-images-in-input 2 requires a wrist camera serial, but none was "
+            f"found in '{args.camera_config}' (robot_cam_serial_numbers[1]) and "
+            "--wrist-camera-serial was not given."
+        )
+
+    wrist_camera = None
+    if use_wrist_camera:
+        logger.info(f"Opening wrist camera (serial {wrist_serial})...")
+        wrist_camera = RealSenseCamera(
+            width=args.camera_width,
+            height=args.camera_height,
+            fps=args.camera_fps,
+            resize_size=args.train_image_size,
+            show_feed=False,
+            serial_number=wrist_serial,
+        )
+
+    logger.info(f"Opening primary camera (serial {primary_serial or 'auto'})...")
     camera = RealSenseCamera(
         width=args.camera_width,
         height=args.camera_height,
@@ -679,6 +830,8 @@ def main():
         resize_size=args.train_image_size,
         show_feed=not args.no_display,
         overlay_text=prompt,
+        serial_number=primary_serial,
+        wrist_camera=wrist_camera,
     )
 
     if args.save_debug_images:
@@ -698,9 +851,14 @@ def main():
 
             # 1. Take a picture (the capture thread keeps the latest frame fresh).
             image = camera.get_image()
+            wrist_image = wrist_camera.get_image() if wrist_camera is not None else None
             if args.save_debug_images:
                 debug_path = os.path.join(args.debug_image_dir, f"step_{step:03d}.jpg")
                 image.save(debug_path)
+                if wrist_image is not None:
+                    wrist_image.save(
+                        os.path.join(args.debug_image_dir, f"step_{step:03d}_wrist.jpg")
+                    )
 
             # 2. Generate action(s) with OpenVLA, then 3. move the robot.
             if args.use_oft:
@@ -710,6 +868,7 @@ def main():
                 actions = predict_action_chunk_oft(
                     cfg_oft, vla, processor, action_head, proprio_projector,
                     noisy_action_projector, image, args.instruction, proprio_state,
+                    wrist_image=wrist_image,
                 )
                 if args.num_open_loop_steps is not None:
                     actions = actions[: args.num_open_loop_steps]
@@ -755,6 +914,8 @@ def main():
         logger.info("Interrupted by user; stopping.")
     finally:
         camera.close()
+        if wrist_camera is not None:
+            wrist_camera.close()
         robot_interface.close()
 
 

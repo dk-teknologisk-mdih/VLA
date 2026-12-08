@@ -62,6 +62,7 @@ Notes:
 """
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -411,6 +412,28 @@ def parse_args() -> argparse.Namespace:
         default=10,
         help="[OFT] W&B logging frequency in gradient steps. Default: 10.",
     )
+    parser.add_argument(
+        "--use-val-set",
+        action="store_true",
+        help="[OFT] Use a validation set and log validation metrics. Requires the RLDS dataset "
+             "to have both 'train' and 'val' splits.",
+    )
+    parser.add_argument(
+        "--val-freq",
+        type=int,
+        default=10_000,
+        help="[OFT] Validation logging frequency in gradient steps (when --use-val-set). "
+             "Default: 10 000.",
+    )
+    parser.add_argument(
+        "--no-merge-lora",
+        dest="merge_lora_during_training",
+        action="store_false",
+        default=True,
+        help="[OFT] Do not merge LoRA weights into the base model when saving checkpoints "
+             "(merging can be very slow on some machines; merge the final checkpoint offline instead). "
+             "Default: merging enabled.",
+    )
 
     # Compute
     parser.add_argument(
@@ -485,6 +508,11 @@ def main() -> None:
             sys.exit("ERROR: --no-lora is not supported with --use-oft (openvla-oft requires LoRA).")
         if args.use_quantization:
             sys.exit("ERROR: --use-quantization is not supported with --use-oft.")
+    else:
+        if args.use_val_set:
+            sys.exit("ERROR: --use-val-set is only supported with --use-oft.")
+
+    if args.use_oft:
         for marker in ("libero", "aloha", "bridge"):
             if marker in args.dataset_name:
                 print(
@@ -512,6 +540,23 @@ def main() -> None:
             "The directory does not appear to contain a valid TFDS/RLDS dataset."
         )
     print(f"[1/3] Dataset found at: {dataset_dir}")
+
+    # If validation is requested, the dataset must contain both 'train' and 'val' splits.
+    if args.use_val_set:
+        splits = set()
+        for info_file in info_files:
+            try:
+                info = json.loads(info_file.read_text())
+            except json.JSONDecodeError:
+                continue
+            splits.update(s.get("name") for s in info.get("splits", []))
+        if not {"train", "val"} <= splits:
+            sys.exit(
+                f"ERROR: --use-val-set requires the dataset to have both 'train' and 'val' splits, "
+                f"but found: {sorted(splits) if splits else 'none'}.\n"
+                "Use resplit_rlds_dataset.py to create a 'val' split first."
+            )
+        print(f"      Dataset has 'train' and 'val' splits (found: {sorted(splits)}).")
 
     # Detect whether the dataset contains a wrist camera view.
     has_wrist = _dataset_has_wrist_image(dataset_dir)
@@ -589,7 +634,9 @@ def main() -> None:
             f"--num_images_in_input={args.num_images_in_input}",
             f"--use_proprio={args.use_proprio}",
             f"--lr_warmup_steps={args.lr_warmup_steps}",
-            "--merge_lora_during_training=True",
+            f"--merge_lora_during_training={args.merge_lora_during_training}",
+            f"--use_val_set={args.use_val_set}",
+            f"--val_freq={args.val_freq}",
             f"--wandb_log_freq={args.wandb_log_freq}",
         ]
         if args.run_id_note:
